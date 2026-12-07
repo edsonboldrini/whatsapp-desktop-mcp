@@ -10,7 +10,7 @@ It reads the database that WhatsApp for Mac already keeps on your disk. Nothing 
 
 ## Requirements
 
-- macOS with [WhatsApp for Mac](https://www.whatsapp.com/download), signed in. You see as much history as that app has synced.
+- macOS with [WhatsApp for Mac](https://www.whatsapp.com/download), signed in. You see as much history as that app has synced. If you only use WhatsApp Web, install WhatsApp for Mac too: it is free and signs in to the same account (see [Why not WhatsApp Web?](#why-not-whatsapp-web)).
 - [Claude Code](https://claude.com/claude-code) or [Claude Desktop](https://claude.ai/download). The installer sets up both if it finds both.
 - Permission for Claude to read WhatsApp's data. macOS asks the first time (click **Allow**); see [Troubleshooting](#troubleshooting) if it doesn't.
 - Apple's Command Line Tools, which provide `python3`. Most developer Macs already have them. If not, the installer tells you to run `xcode-select --install`.
@@ -107,6 +107,12 @@ This removes the server from Claude Code and Claude Desktop and deletes its file
 ## How it works
 
 WhatsApp for Mac stores your chats in a SQLite database at `~/Library/Group Containers/group.net.whatsapp.WhatsApp.shared/ChatStorage.sqlite`. `server.py` is an [MCP](https://modelcontextprotocol.io) server that Claude starts when it needs it. It opens that file in read-only mode and answers Claude's tool calls with text and, for photos, images. It only works with the native WhatsApp for Mac app, not WhatsApp Web.
+
+### Why not WhatsApp Web?
+
+WhatsApp Web keeps your chats inside the browser, and in a form that is much harder to read. They sit in the browser's IndexedDB, where each message is stored as an opaque, encrypted blob rather than as text. Reading them would mean parsing each browser's storage format (Chrome, Arc, Edge and Brave lay it out differently, Safari differs again), recovering the key WhatsApp Web keeps in the browser, and redoing that work every time WhatsApp ships a web update. The alternative, injecting code into an open WhatsApp Web tab, only works while the tab is open and looks like the automation WhatsApp watches for. Installing WhatsApp for Mac takes a few minutes and avoids all of that.
+
+### Stability
 
 The database layout is not a public API. A WhatsApp update could change it and break this server; if that happens, open an issue.
 
