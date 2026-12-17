@@ -2,15 +2,16 @@
 
 Let Claude read your WhatsApp chats on a Mac. Ask "What did I miss in the family group today?" or "Find the address Ana sent me last month", and Claude reads the answer from your own chat history.
 
-It reads the database that WhatsApp for Mac already keeps on your disk. Nothing to link, no QR code, no extra device on your account.
+It reads the history already kept on your disk by WhatsApp for Mac, or by the ZapFast app when you pass `source: "zapfast"`. Nothing to link, no QR code, no extra device on your account.
 
-- **Read-only.** It opens the database in read-only mode and has no way to send, edit or delete messages.
-- **Local.** It never talks to WhatsApp's servers. To WhatsApp, your account looks exactly as before: your phone plus the official Mac app.
-- **One file, no dependencies.** A single Python script that uses only the standard library. Voice-note transcription is an optional add-on.
+- **Read-only.** It opens the database or archive in read-only mode and has no way to send, edit or delete messages.
+- **Local.** It never talks to WhatsApp's servers. To WhatsApp, your account looks exactly as before: your phone plus the official Mac app or ZapFast.
+- **One file, no dependencies.** A single Python script that uses only the standard library. Voice-note transcription is an optional add-on; reading ZapFast also needs the `sqlcipher` CLI.
 
 ## Requirements
 
 - macOS with [WhatsApp for Mac](https://www.whatsapp.com/download), signed in. You see as much history as that app has synced. If you only use WhatsApp Web, install WhatsApp for Mac too: it is free and signs in to the same account (see [Why not WhatsApp Web?](#why-not-whatsapp-web)).
+- To read ZapFast's archive instead, ZapFast linked on the same Mac and the `sqlcipher` CLI (`brew install sqlcipher`).
 - [Claude Code](https://claude.com/claude-code) or [Claude Desktop](https://claude.ai/download). The installer sets up both if it finds both.
 - Permission for Claude to read WhatsApp's data. macOS asks the first time (click **Allow**); see [Troubleshooting](#troubleshooting) if it doesn't.
 - Apple's Command Line Tools, which provide `python3`. Most developer Macs already have them. If not, the installer tells you to run `xcode-select --install`.
@@ -55,6 +56,8 @@ Claude picks from five tools:
 | `search_messages` | Finds messages whose text or caption contains some text, in all chats or in one. |
 | `get_images` | Shows Claude the photos themselves, with sender, time and caption, so you don't have to copy and paste them. |
 | `transcribe_audio` | Turns voice notes into text on your Mac. Needs the optional audio setup. |
+
+`list_chats`, `read_chat` and `search_messages` accept `source: "whatsapp"` (default) or `source: "zapfast"` to read the ZapFast app's archive. `get_images` and `transcribe_audio` work only with WhatsApp for Mac.
 
 ## Photos
 
