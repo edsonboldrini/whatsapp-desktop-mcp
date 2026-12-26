@@ -5,7 +5,9 @@ It reads ChatStorage.sqlite, the database the native WhatsApp for Mac app
 keeps in its group container. With source "zapfast" it reads ZapFast's
 SQLCipher archive instead, unlocked with the key ZapFast keeps in the macOS
 Keychain. It never writes to either, never connects to WhatsApp's servers,
-and cannot send messages.
+and cannot send messages. A ZapFast photo or voice note that is not on disk
+yet is downloaded by the running ZapFast (`zapfast download`), as opening it
+there would.
 
 Standard library only (Python 3.9+, as shipped with the macOS Command Line
 Tools). Speaks MCP over stdio: newline-delimited JSON-RPC 2.0.
@@ -17,11 +19,13 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime
 
 VERSION = "1.0.0"
@@ -38,8 +42,11 @@ MAX_IMAGES = 5
 IMAGE_SIDE = 1568  # longest side Claude uses without downscaling
 ZAPFAST_ACCOUNTS = os.path.expanduser("~/Library/Application Support/me.paolino.zapfast/accounts")
 ZAPFAST_SERVICE = "rocks.zapfast.ZapFast"  # ZapFast's Keychain service (src/archive/encryption.rs)
+ZAPFAST_WAIT = 60  # seconds to wait for a download ZapFast was asked for
+ZF_ID = re.compile(r"[A-Za-z0-9-]{1,128}")  # the message ids `zapfast download` accepts (src/target.rs)
 
 MEDIA = {1: "image", 2: "video", 3: "audio", 4: "contact", 5: "location", 8: "document", 15: "sticker"}
+WA_KINDS = {"image": 1, "audio": 3}  # the ZMESSAGETYPE get_images and transcribe_audio read
 SYSTEM_TYPES = (6, 10)  # group events and system notices
 SESSION = {0: "chat", 1: "group", 2: "broadcast", 3: "status", 4: "community", 5: "channel"}
 
@@ -289,20 +296,26 @@ WITH m AS (
   FROM messages m
   WHERE NOT EXISTS (SELECT 1 FROM message_removals r WHERE r.chat = m.chat AND r.id = m.id) %s
   ORDER BY m.timestamp DESC LIMIT %d)
-SELECT m.timestamp, m.content, m.from_me, m.phone, c.name chat, c.kind,
+SELECT m.id, m.chat jid, m.timestamp, m.content, m.from_me, m.phone, c.name chat, c.kind,
   COALESCE(NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), NULLIF(m.sender_name, '')) name
 FROM m LEFT JOIN chats c ON c.id = m.chat LEFT JOIN contacts ct ON ct.id = m.phone || '@s.whatsapp.net'
 ORDER BY m.timestamp DESC"""
 
 
-def zf_fmt_message(row, with_chat=False):
+def zf_content(row):
     try:
-        content = json.loads(row["content"])
+        return json.loads(row["content"])
     except ValueError:
-        content = {}
+        return {}
+
+
+def zf_fmt_message(row, with_chat=False):
+    content = zf_content(row)
     kind = content.get("kind", "unknown")
     text = content.get("text") or content.get("caption") or ""
-    body = text if kind == "text" else " ".join(filter(None, ["<%s>" % kind, text]))
+    # an attachment gets its id, for get_images and transcribe_audio
+    tag = "<%s #%s>" % (kind, row["id"]) if "media" in content else "<%s>" % kind
+    body = text if kind == "text" else " ".join(filter(None, [tag, text]))
     if row["from_me"]:
         sender = "me"
     elif row["kind"] == "direct":
@@ -356,22 +369,85 @@ def zf_search_messages(query, chat, limit, since):
 def find_tool(name):
     # Claude Desktop starts servers with a minimal PATH, so also look in Homebrew's folders.
     return shutil.which(name) or next(
-        (p for p in ("/opt/homebrew/bin/" + name, "/usr/local/bin/" + name) if os.path.exists(p)), None)
+        (p for p in ("/opt/homebrew/bin/" + name, "/usr/local/bin/" + name, os.path.expanduser("~/.local/bin/" + name))
+         if os.path.exists(p)), None)
 
 
-def transcribe(con, whisper, message_id):
-    cached = os.path.join(TRANSCRIPTS, "%d.txt" % message_id)
-    if os.path.exists(cached):
+def on_disk(path):
+    return bool(path) and os.path.isfile(path) and os.path.getsize(path) > 0
+
+
+def media_id(mid, source):
+    """mid as source files it (a number for whatsapp, ZapFast's id string for zapfast), or None."""
+    text = str(mid)
+    if source == "zapfast":
+        return text if ZF_ID.fullmatch(text) else None
+    return int(text) if text.isascii() and text.isdigit() else None
+
+
+def media(key, kind, source):
+    """(path, message line) of the image or audio file of message key, or (None, why not)."""
+    if key is None:
+        return None, "not a %s message id" % source
+    return zf_media(key, kind) if source == "zapfast" else wa_media(key, kind)
+
+
+def wa_media(key, kind):
+    with connect() as con:
+        row = con.execute(MESSAGES + " AND m.Z_PK = ? AND m.ZMESSAGETYPE = ?", (key, WA_KINDS[kind])).fetchone()
+    if not row:
+        return None, "no %s message with this id" % kind
+    path = os.path.join(MEDIA_DIR, row["media"] or "")
+    if not row["media"] or not os.path.exists(path):
+        verb = "play" if kind == "audio" else "open"
+        return None, "not downloaded yet: %s it once in WhatsApp for Mac, then try again" % verb
+    return path, fmt_message(row, with_chat=True)
+
+
+def zf_media(key, kind):
+    rows = zapfast_query(ZF_MESSAGES % (" AND m.id = %s" % lit(key), 2))
+    if len(rows) != 1:
+        return None, "several ZapFast chats have a message with this id" if rows else "no ZapFast message with this id"
+    row, content = rows[0], zf_content(rows[0])
+    path = (content.get("media") or {}).get("path")
+    if content.get("kind") != kind or not path:
+        return None, "no %s message with this id" % kind
+    if not on_disk(path):
+        path, problem = zf_download(row["jid"], key)
+        if problem:
+            return None, problem
+    return path, zf_fmt_message(row, with_chat=True)
+
+
+def zf_download(chat, key):
+    """Ask the running ZapFast to download the attachment, then wait for the file the archive points to."""
+    tool = find_tool("zapfast")
+    if not tool:
+        return None, "not downloaded yet, and the zapfast command that asks ZapFast for it is not installed"
+    r = subprocess.run([tool, "download", "--", chat, key], capture_output=True, timeout=30)
+    if r.returncode:
+        error = r.stderr.decode("utf-8", "replace").strip() or "exit status %d" % r.returncode
+        return None, "ZapFast did not download it: %s" % error
+    # ZapFast renames a download into place only once it is verified, so a file that exists is complete.
+    sql = "SELECT json_extract(content, '$.media.path') path FROM messages WHERE chat = %s AND id = %s"
+    deadline = time.monotonic() + ZAPFAST_WAIT
+    while time.monotonic() < deadline:
+        time.sleep(0.5)
+        path = next((row["path"] for row in zapfast_query(sql % (lit(chat), lit(key)))), None)
+        if on_disk(path):
+            return path, None
+    return None, "ZapFast did not finish downloading it within %d seconds; try again later" % ZAPFAST_WAIT
+
+
+def transcribe(whisper, mid, source):
+    key = media_id(mid, source)
+    cached = os.path.join(TRANSCRIPTS, "%s%s.txt" % ("zf-" if source == "zapfast" else "", key))
+    if key is not None and os.path.exists(cached):
         with open(cached, encoding="utf-8") as f:
             return f.read()
-    row = con.execute(
-        """SELECT i.ZMEDIALOCALPATH path FROM ZWAMESSAGE m JOIN ZWAMEDIAITEM i ON i.Z_PK = m.ZMEDIAITEM
-        WHERE m.Z_PK = ? AND m.ZMESSAGETYPE = 3""", (message_id,)).fetchone()
-    if not row:
-        return "no audio message with this id"
-    audio = os.path.join(MEDIA_DIR, row["path"] or "")
-    if not row["path"] or not os.path.exists(audio):
-        return "not downloaded yet: play it once in WhatsApp for Mac, then try again"
+    audio, problem = media(key, "audio", source)
+    if not audio:
+        return problem
     with tempfile.TemporaryDirectory() as tmp:
         wav = os.path.join(tmp, "audio.wav")
         # afconvert ships with macOS and decodes WhatsApp's Opus voice notes.
@@ -381,12 +457,13 @@ def transcribe(con, whisper, message_id):
                              check=True, capture_output=True, text=True, timeout=900)
     text = " ".join(out.stdout.split()) or "(no speech detected)"
     os.makedirs(TRANSCRIPTS, exist_ok=True)
-    with open(cached, "w", encoding="utf-8") as f:
+    with open(cached + ".tmp", "w", encoding="utf-8") as f:
         f.write(text)
+    os.replace(cached + ".tmp", cached)  # a cut-off write never becomes the cached transcript
     return text
 
 
-def transcribe_audio(message_ids):
+def transcribe_audio(message_ids, source="whatsapp"):
     whisper = find_tool("whisper-cli")
     if not whisper or not os.path.exists(WHISPER_MODEL):
         raise UserError(
@@ -394,36 +471,32 @@ def transcribe_audio(message_ids):
             "curl -fsSL https://raw.githubusercontent.com/edsonboldrini/whatsapp-desktop-mcp/main/install.sh"
             " | sh -s -- --audio")
     lines = []
-    with connect() as con:
-        for mid in message_ids[:MAX_AUDIO]:
-            try:
-                lines.append("#%d: %s" % (int(mid), transcribe(con, whisper, int(mid))))
-            except (subprocess.SubprocessError, OSError) as e:  # one bad file must not lose the rest
-                lines.append("#%s: could not transcribe (%s)" % (mid, type(e).__name__))
+    for mid in message_ids[:MAX_AUDIO]:
+        try:
+            lines.append("#%s: %s" % (mid, transcribe(whisper, mid, source)))
+        except (subprocess.SubprocessError, OSError) as e:  # one bad file must not lose the rest
+            lines.append("#%s: could not transcribe (%s)" % (mid, type(e).__name__))
     return "\n".join(lines)
 
 
-def get_images(message_ids):
-    """Each image as a caption line plus the picture, scaled down with macOS's built-in sips."""
+def picture(path):
+    """The image at path as an MCP image item, scaled down with macOS's built-in sips."""
+    with tempfile.TemporaryDirectory() as tmp:
+        small = os.path.join(tmp, "small.jpg")
+        subprocess.run(["/usr/bin/sips", "-s", "format", "jpeg", "-s", "formatOptions", "80",
+                        "-Z", str(IMAGE_SIDE), path, "--out", small], check=True, capture_output=True, timeout=60)
+        with open(small, "rb") as f:
+            return {"type": "image", "data": base64.b64encode(f.read()).decode(), "mimeType": "image/jpeg"}
+
+
+def get_images(message_ids, source="whatsapp"):
+    """Each image as a caption line plus the picture."""
     content = []
-    with connect() as con, tempfile.TemporaryDirectory() as tmp:
-        for mid in message_ids[:MAX_IMAGES]:
-            row = con.execute(MESSAGES + " AND m.Z_PK = ? AND m.ZMESSAGETYPE = 1", (int(mid),)).fetchone()
-            path = os.path.join(MEDIA_DIR, row["media"]) if row and row["media"] else ""
-            if not row:
-                note = "#%s: no image message with this id" % mid
-            elif not os.path.exists(path):
-                note = "#%s: not downloaded yet: open it once in WhatsApp for Mac, then try again" % mid
-            else:
-                note = fmt_message(row, with_chat=True)
-                small = os.path.join(tmp, "%s.jpg" % mid)
-                subprocess.run(["/usr/bin/sips", "-s", "format", "jpeg", "-s", "formatOptions", "80",
-                                "-Z", str(IMAGE_SIDE), path, "--out", small], check=True, capture_output=True, timeout=60)
-                with open(small, "rb") as f:
-                    image = {"type": "image", "data": base64.b64encode(f.read()).decode(), "mimeType": "image/jpeg"}
-                content += [{"type": "text", "text": note}, image]
-                continue
-            content.append({"type": "text", "text": note})
+    for mid in message_ids[:MAX_IMAGES]:
+        path, note = media(media_id(mid, source), "image", source)
+        content.append({"type": "text", "text": note if path else "#%s: %s" % (mid, note)})
+        if path:
+            content.append(picture(path))
     return content
 
 
@@ -433,7 +506,9 @@ DATE = {"type": "string", "description": "YYYY-MM-DD, local time"}
 CHAT = {"type": "string", "description": "Chat name (or part of it) or JID, as shown by list_chats"}
 SOURCE = {"type": "string", "enum": ["whatsapp", "zapfast"],
           "description": "whatsapp (default): WhatsApp for Mac. zapfast: the ZapFast app's archive, which may be "
-                         "more recent and shows group senders' phone numbers. Media ids work only with whatsapp."}
+                         "more recent and shows group senders' phone numbers. A media id works only with the source "
+                         "that showed it."}
+IDS = {"type": ["integer", "string"]}
 TOOLS = {
     "list_chats": (
         list_chats,
@@ -453,13 +528,16 @@ TOOLS = {
         {"query": STR, "chat": CHAT, "limit": INT, "since": DATE, "source": SOURCE}, ["query"]),
     "get_images": (
         get_images,
-        "Show images, given the ids from <image #id>, with sender, time and caption. At most %d per call." % MAX_IMAGES,
-        {"message_ids": {"type": "array", "items": {"type": "integer"}, "maxItems": MAX_IMAGES}}, ["message_ids"]),
+        "Show images, given the ids from <image #id>, with sender, time and caption. At most %d per call. "
+        "With source zapfast, a photo ZapFast has not downloaded yet is downloaded through the running ZapFast "
+        "first." % MAX_IMAGES,
+        {"message_ids": {"type": "array", "items": IDS, "maxItems": MAX_IMAGES}, "source": SOURCE}, ["message_ids"]),
     "transcribe_audio": (
         transcribe_audio,
         "Transcribe voice notes on this Mac with Whisper, given the ids from <audio #id>. At most %d per call. "
-        "Takes a few seconds per minute of audio; results are cached." % MAX_AUDIO,
-        {"message_ids": {"type": "array", "items": {"type": "integer"}, "maxItems": MAX_AUDIO}}, ["message_ids"]),
+        "Takes a few seconds per minute of audio; results are cached. With source zapfast, a voice note ZapFast "
+        "has not downloaded yet is downloaded through the running ZapFast first." % MAX_AUDIO,
+        {"message_ids": {"type": "array", "items": IDS, "maxItems": MAX_AUDIO}, "source": SOURCE}, ["message_ids"]),
 }
 
 
@@ -529,6 +607,8 @@ def check():
     assert read_chat(newest[0], limit=3).startswith("Chat: ")
     assert search_messages("zz-no-such-text-zz") == "No messages match."
     assert get_images([1]) == [{"type": "text", "text": "#1: no image message with this id"}]
+    assert get_images(["../x"]) == [{"type": "text", "text": "#../x: not a whatsapp message id"}]
+    assert media_id("7", "whatsapp") == 7 and media_id("../x", "zapfast") is None
     try:
         read_chat("zz-no-such-chat-zz")
         raise AssertionError("unknown chat did not fail")
@@ -543,6 +623,10 @@ def check():
         assert read_chat(newest, limit=3, source="zapfast").startswith("Chat: ")
         assert search_messages("zz-no-such-text-zz", source="zapfast") == "No messages match."
         assert lit("it's") == "'it''s'" and lit(5) == "5"
+        assert get_images(["zz-no-such-id"], source="zapfast") == [
+            {"type": "text", "text": "#zz-no-such-id: no ZapFast message with this id"}]
+        photo = {"id": "AB12", "from_me": 1, "timestamp": 0, "content": '{"kind": "image", "media": {}}'}
+        assert zf_fmt_message(photo).endswith("me: <image #AB12>")
         zapfast = "%d messages readable" % zapfast_query("SELECT COUNT(*) n FROM messages")[0]["n"]
     audio = "on" if find_tool("whisper-cli") and os.path.exists(WHISPER_MODEL) else "off (install with --audio)"
     print("OK: %d chats, %d messages readable. ZapFast: %s. Audio transcription: %s."

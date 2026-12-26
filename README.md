@@ -5,7 +5,7 @@ Let Claude read your WhatsApp chats on a Mac. Ask "What did I miss in the family
 It reads the history already kept on your disk by WhatsApp for Mac, or by the ZapFast app when you pass `source: "zapfast"`. Nothing to link, no QR code, no extra device on your account.
 
 - **Read-only.** It opens the database or archive in read-only mode and has no way to send, edit or delete messages.
-- **Local.** It never talks to WhatsApp's servers. To WhatsApp, your account looks exactly as before: your phone plus the official Mac app or ZapFast.
+- **Local.** It never talks to WhatsApp's servers. With ZapFast, a photo or voice note that is not on disk yet is downloaded by the running ZapFast, as opening it there would. To WhatsApp, your account looks exactly as before: your phone plus the official Mac app or ZapFast.
 - **One file, no dependencies.** A single Python script that uses only the standard library. Voice-note transcription is an optional add-on; reading ZapFast also needs the `sqlcipher` CLI.
 
 ## Requirements
@@ -57,7 +57,7 @@ Claude picks from five tools:
 | `get_images` | Shows Claude the photos themselves, with sender, time and caption, so you don't have to copy and paste them. |
 | `transcribe_audio` | Turns voice notes into text on your Mac. Needs the optional audio setup. |
 
-`list_chats`, `read_chat` and `search_messages` accept `source: "whatsapp"` (default) or `source: "zapfast"` to read the ZapFast app's archive. `get_images` and `transcribe_audio` work only with WhatsApp for Mac.
+Every tool accepts `source: "whatsapp"` (default) or `source: "zapfast"` to read the ZapFast app's archive. A media id works only with the source that showed it.
 
 ## Photos
 
@@ -113,7 +113,7 @@ WhatsApp for Mac stores your chats in a SQLite database at `~/Library/Group Cont
 
 ### ZapFast
 
-If you use ZapFast, pass `source: "zapfast"` to `list_chats`, `read_chat` or `search_messages` to read its archive instead. ZapFast keeps its own copy of your history, which can be newer than WhatsApp for Mac's, and it shows each group sender's phone number. Its archive is encrypted with SQLCipher, so this needs the `sqlcipher` CLI (`brew install sqlcipher`). The key comes from the macOS Keychain: the first time, macOS asks whether `security` may read it, so click Always Allow. The server opens the archive read-only and passes the key on stdin, never on the command line. `get_images` and `transcribe_audio` work only with WhatsApp for Mac.
+If you use ZapFast, pass `source: "zapfast"` to any tool to read its archive instead. ZapFast keeps its own copy of your history, which can be newer than WhatsApp for Mac's, and it shows each group sender's phone number. Its archive is encrypted with SQLCipher, so this needs the `sqlcipher` CLI (`brew install sqlcipher`). The key comes from the macOS Keychain: the first time, macOS asks whether `security` may read it, so click Always Allow. The server opens the archive read-only and passes the key on stdin, never on the command line. ZapFast downloads a photo or voice note only when it is shown, so when `get_images` or `transcribe_audio` asks for one that is not on disk yet, the server runs `zapfast download <chat> <id>` and waits up to 60 seconds for the file. That needs a ZapFast build with the `download` command, running and connected.
 
 ### Why not WhatsApp Web?
 
